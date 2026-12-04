@@ -6,14 +6,16 @@ import os
 import secrets
 import time
 from pathlib import Path
+from urllib.parse import quote
 
-from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException
-from fastapi.responses import FileResponse, Response
+from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
 
-from . import crypto, db
+from . import crypto, db, net, oauth
 from .connectors import REGISTRY, build, kinds
+from .connectors.base import ConnectorError
 from .engine import Runner
 
 STATIC = Path(__file__).parent / "static"
@@ -57,11 +59,16 @@ def _conn_row(cid):
 def _public_conn(r):
     cls = REGISTRY.get(r["kind"])
     cfg = crypto.dec(r["config"]) or {}
-    secret_names = {f["name"] for f in (cls.FIELDS if cls else []) if f.get("secret")}
+    fields = cls.FIELDS if cls else []
+    secret_names = {f["name"] for f in fields if f.get("secret")}
+    plain_names = {f["name"] for f in fields if not f.get("secret")}
+    inst = cls(cfg) if cls else None
     return {"id": r["id"], "name": r["name"], "kind": r["kind"],
             "label": cls.label if cls else r["kind"], "roles": list(cls.roles) if cls else [],
-            "needs_user_secret": bool(cls and cls(cfg).needs_user_secret()),
-            "config": {k: v for k, v in cfg.items() if k not in secret_names},
+            "needs_user_secret": bool(inst and inst.needs_user_secret()),
+            "user_signin": bool(inst and inst.user_signin()),
+            "oauth": inst.oauth_info() if inst else None,
+            "config": {k: v for k, v in cfg.items() if k in plain_names},
             "secrets_set": sorted(k for k in secret_names if cfg.get(k))}
 
 
@@ -110,7 +117,12 @@ def update_connection(cid: int, body: dict = Body(...)):
     for f in cls.FIELDS:
         if f.get("secret") and not new.get(f["name"]) and old.get(f["name"]):
             new[f["name"]] = old[f["name"]]
+    field_names = {f["name"] for f in cls.FIELDS}
+    for k, v in old.items():           # keep sign-in state (refresh tokens etc.)
+        if k not in field_names and k not in new:
+            new[k] = v
     db.x("UPDATE connections SET name=?, config=? WHERE id=?", (body.get("name") or r["name"], crypto.enc(new), cid))
+    net.drop_shared(("conn", cid))
     return _public_conn(_conn_row(cid))
 
 
@@ -128,6 +140,37 @@ def test_connection(cid: int):
         return {"ok": True, "message": build(_conn_row(cid)).test()}
     except Exception as e:
         return {"ok": False, "message": str(e)[:1000]}
+
+
+@api.get("/oauth/info")
+def oauth_info(request: Request):
+    return {"redirect_uri": oauth.redirect_uri(request), "public_url_set": bool(os.environ.get("CM_PUBLIC_URL")),
+            "server_apps": {k: bool(os.environ.get(f"CM_{k}_CLIENT_ID") and os.environ.get(f"CM_{k}_CLIENT_SECRET"))
+                            for k in ("BOX", "MS", "GOOGLE")}}
+
+
+@api.post("/connections/{cid}/oauth/start")
+def oauth_start(cid: int, request: Request):
+    row = _conn_row(cid)
+    c = build(row)
+    if not c.oauth_label():
+        raise HTTPException(400, "this connection has no browser sign-in in its current mode")
+    rd = oauth.redirect_uri(request)
+    try:
+        return {"url": c.oauth_start(rd, oauth.new_state(kind="conn", conn_id=cid, redirect_uri=rd))}
+    except Exception as e:
+        _err(e)
+
+
+@api.post("/connections/{cid}/oauth/signout")
+def oauth_signout(cid: int):
+    row = _conn_row(cid)
+    cfg = crypto.dec(row["config"]) or {}
+    for k in REGISTRY[row["kind"]].STATE_KEYS:
+        cfg.pop(k, None)
+    db.x("UPDATE connections SET config=? WHERE id=?", (crypto.enc(cfg), cid))
+    net.drop_shared(("conn", cid))
+    return {"ok": True}
 
 
 @api.get("/connections/{cid}/users")
@@ -193,6 +236,8 @@ def delete_project(pid: int):
 def _public_mapping(m):
     m = dict(m)
     m["has_secret"] = bool(m.pop("source_secret", None))
+    m["target_connected"] = bool(m.pop("target_secret", None))
+    m.pop("invite_token", None)
     m["scan"] = json.loads(m["scan"]) if m.get("scan") else None
     return m
 
@@ -329,6 +374,38 @@ def export_csv(pid: int):
                 f"mappings-{pid}.csv")
 
 
+def _invite_url(request, m):
+    tok = m.get("invite_token")
+    if not tok:
+        tok = secrets.token_urlsafe(24)
+        db.x("UPDATE mappings SET invite_token=? WHERE id=?", (tok, m["id"]))
+    return f"{oauth.public_base(request)}/oauth/invite/{tok}"
+
+
+@api.post("/mappings/{mid}/invite")
+def mapping_invite(mid: int, request: Request):
+    m = db.one("SELECT * FROM mappings WHERE id=?", (mid,))
+    if not m:
+        raise HTTPException(404)
+    if not m["target_user"]:
+        raise HTTPException(400, "map a target user first")
+    return {"url": _invite_url(request, m), "target_user": m["target_user"]}
+
+
+@api.post("/mappings/{mid}/disconnect")
+def mapping_disconnect(mid: int):
+    db.x("UPDATE mappings SET target_secret=NULL WHERE id=?", (mid,))
+    return {"ok": True}
+
+
+@api.get("/projects/{pid}/invites.csv")
+def invites_csv(pid: int, request: Request):
+    rows = []
+    for m in db.q("SELECT * FROM mappings WHERE project_id=? AND target_user IS NOT NULL ORDER BY source_user", (pid,)):
+        rows.append([m["source_user"], m["target_user"], "yes" if m["target_secret"] else "no", _invite_url(request, m)])
+    return _csv(rows, ["source_user", "target_user", "connected", "sign_in_link"], f"sign-in-links-{pid}.csv")
+
+
 # ---------------- jobs
 @api.post("/projects/{pid}/jobs")
 def start_job(pid: int, body: dict = Body(...)):
@@ -347,6 +424,12 @@ def start_job(pid: int, body: dict = Body(...)):
         missing = [r["source_user"] for r in rows if not r["target_user"]]
         if missing:
             raise HTTPException(400, f"no target user mapped for: {', '.join(missing[:10])}")
+        p = _project(pid)
+        if build(_conn_row(p["target_id"])).user_signin():
+            pending = [r["target_user"] for r in rows if not r.get("target_secret")]
+            if pending:
+                raise HTTPException(400, f"not signed in to the destination yet: {', '.join(pending[:10])}"
+                                         f"{' …' if len(pending) > 10 else ''}. Send them their sign-in links.")
     if not rows:
         raise HTTPException(400, "no users selected")
     return {"job_id": runner.submit(pid, kind, [r["id"] for r in rows])}
@@ -426,6 +509,51 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 @app.get("/", dependencies=[Depends(auth)])
 def index():
     return FileResponse(STATIC / "index.html")
+
+
+# ---------------- public sign-in routes (protected by one-time state / unguessable invite token)
+@app.get("/oauth/callback")
+def oauth_callback(request: Request):
+    params = dict(request.query_params)
+    st = oauth.pop_state(params.get("state"))
+    if not st:
+        return HTMLResponse(oauth.page("Sign-in link expired", "Start the sign-in again.", ok=False), 400)
+    rd = st["redirect_uri"]
+    if st["kind"] == "conn":
+        try:
+            msg = build(_conn_row(st["conn_id"])).oauth_finish(params, rd)
+            res = "ok"
+        except Exception as e:
+            msg, res = str(e)[:500], "error"
+        return RedirectResponse(f"/#/connections?oauth={res}&msg={quote(msg)}", 303)
+    m = db.one("SELECT * FROM mappings WHERE id=?", (st["mapping_id"],))
+    if not m:
+        return HTMLResponse(oauth.page("Link no longer valid", "Ask your administrator for a new link.", False), 400)
+    p = _project(m["project_id"])
+    try:
+        msg, secret = build(_conn_row(p["target_id"])).oauth_finish(params, rd, mapping=m)
+    except Exception as e:
+        return HTMLResponse(oauth.page("Couldn't connect your account", str(e)[:500], False), 400)
+    db.x("UPDATE mappings SET target_secret=? WHERE id=?", (crypto.enc(secret), m["id"]))
+    return HTMLResponse(oauth.page("You're all set",
+                                   f"{msg}. Your files will be copied into your account. You can close this tab."))
+
+
+@app.get("/oauth/invite/{token}")
+def oauth_invite(token: str, request: Request):
+    m = db.one("SELECT * FROM mappings WHERE invite_token=?", (token,)) if len(token) >= 20 else None
+    if not m or not m["target_user"]:
+        return HTMLResponse(oauth.page("Link not valid", "Ask your administrator for a new link.", False), 404)
+    p = _project(m["project_id"])
+    c = build(_conn_row(p["target_id"]))
+    if not c.user_signin():
+        return HTMLResponse(oauth.page("Nothing to do", "This migration doesn't need you to sign in.", True))
+    rd = oauth.redirect_uri(request)
+    try:
+        url = c.oauth_start(rd, oauth.new_state(kind="mapping", mapping_id=m["id"], redirect_uri=rd), mapping=m)
+    except ConnectorError as e:
+        return HTMLResponse(oauth.page("Sign-in unavailable", str(e), False), 500)
+    return RedirectResponse(url, 303)
 
 
 @app.get("/healthz")

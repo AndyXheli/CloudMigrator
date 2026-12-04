@@ -17,4 +17,4 @@ def build(row) -> Connector:
     cls = REGISTRY.get(row["kind"])
     if not cls:
         raise ConnectorError(f"unknown connector kind {row['kind']}")
-    return cls(crypto.dec(row["config"]) or {})
+    return cls(crypto.dec(row["config"]) or {}, conn_id=row["id"])

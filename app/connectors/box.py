@@ -6,12 +6,13 @@ import json
 import secrets
 import threading
 import time
+from urllib.parse import urlencode
 
 import jwt
 from cryptography.hazmat.primitives import serialization
 
 from .. import net
-from .base import Connector, ConnectorError, PutResult, TargetUser, field, iso, split
+from .base import Connector, ConnectorError, PutResult, TargetUser, field, iso, oauth_error, split
 
 API = "https://api.box.com/2.0"
 UPLOAD = "https://upload.box.com/api/2.0"
@@ -155,11 +156,14 @@ class BoxConnector(Connector):
     label = "Box"
     roles = ("target",)
     max_name = 255
+    ENV_APP = "BOX"
     FIELDS = [
-        field("auth_mode", "Authentication", type="select", default="ccg",
-              options=[["ccg", "Client Credentials Grant (CCG)"], ["jwt", "JWT (server authentication)"]]),
-        field("client_id", "Client ID", show_if={"auth_mode": "ccg"}),
-        field("client_secret", "Client secret", type="password", secret=True, show_if={"auth_mode": "ccg"}),
+        field("auth_mode", "Authentication", type="select", default="oauth",
+              options=[["oauth", "Sign in with Box in the browser (OAuth 2.0, admin account)"],
+                       ["ccg", "Client Credentials Grant (CCG)"], ["jwt", "JWT (server authentication)"]]),
+        field("client_id", "Client ID", show_if={"auth_mode": ["oauth", "ccg"]},
+              help="OAuth: leave blank to use the server-wide app (CM_BOX_CLIENT_ID)"),
+        field("client_secret", "Client secret", type="password", secret=True, show_if={"auth_mode": ["oauth", "ccg"]}),
         field("enterprise_id", "Enterprise ID", show_if={"auth_mode": "ccg"}),
         field("jwt_config", "JWT config JSON", type="textarea", secret=True, show_if={"auth_mode": "jwt"},
               help="Paste the *_config.json downloaded from the Box Developer Console"),
@@ -167,14 +171,59 @@ class BoxConnector(Connector):
               help="0 = each user's root. Folder IDs are per-user, so leave at 0 unless you know why."),
     ]
 
-    def __init__(self, cfg):
-        super().__init__(cfg)
-        self.tokens = net.TokenCache(self._fetch_token)
+    def __init__(self, cfg, conn_id=None):
+        super().__init__(cfg, conn_id)
         self._c = net.client()
+        if self._mode() == "oauth" and conn_id:
+            self.tokens = net.shared_cache(("conn", conn_id, "box"), self._fetch_token)
+        else:
+            self.tokens = net.TokenCache(self._fetch_token)
 
+    def _mode(self):
+        return self.cfg.get("auth_mode") or "ccg"
+
+    # ---------- browser sign-in
+    def oauth_label(self):
+        return "Sign in with Box" if self._mode() == "oauth" else None
+
+    def oauth_start(self, redirect_uri, state, mapping=None):
+        cid, _ = self.app_creds()
+        return "https://account.box.com/api/oauth2/authorize?" + urlencode(
+            {"response_type": "code", "client_id": cid, "redirect_uri": redirect_uri, "state": state})
+
+    def oauth_finish(self, params, redirect_uri, mapping=None):
+        oauth_error(params)
+        cid, sec = self.app_creds()
+        r = net.call(self._c, "POST", TOKEN_URL, data={"grant_type": "authorization_code", "code": params["code"],
+                                                       "client_id": cid, "client_secret": sec})
+        j = net.need(r, 200, ctx="Box sign-in").json()
+        me = net.need(net.call(self._c, "GET", f"{API}/users/me", params={"fields": "name,login,role"},
+                               headers={"Authorization": f"Bearer {j['access_token']}"}), 200, ctx="Box").json()
+        self.mark_connected(f"{me.get('name')} <{me.get('login')}>", refresh_token=j["refresh_token"])
+        self.tokens.put(j["access_token"], j.get("expires_in", 3600))
+        msg = f"Signed in to Box as {me.get('login')} ({me.get('role')})"
+        if me.get("role") not in ("admin", "coadmin"):
+            msg += ". Warning: writing into other users' accounts (As-User) needs an Admin or Co-Admin"
+        return msg
+
+    # ---------- tokens
     def _fetch_token(self, _key):
         c = self.cfg
-        if c.get("auth_mode", "ccg") == "jwt":
+        mode = self._mode()
+        if mode == "oauth":
+            rt = self.fresh_cfg("refresh_token")
+            if not rt:
+                raise ConnectorError("Box is not signed in: click 'Sign in with Box' on the connection")
+            cid, sec = self.app_creds()
+            r = net.call(self._c, "POST", TOKEN_URL, data={"grant_type": "refresh_token", "refresh_token": rt,
+                                                           "client_id": cid, "client_secret": sec})
+            if r.status_code in (400, 401):
+                raise ConnectorError("Box sign-in expired or was revoked (refresh tokens last 60 days "
+                                     "unused): sign in again on the connection")
+            j = net.need(r, 200, ctx="Box token refresh").json()
+            self.save_cfg(refresh_token=j["refresh_token"])   # Box refresh tokens are single-use
+            return j["access_token"], j.get("expires_in", 3600)
+        if mode == "jwt":
             try:
                 j = json.loads(c.get("jwt_config") or "")
                 s, a = j["boxAppSettings"], j["boxAppSettings"]["appAuth"]
@@ -188,12 +237,11 @@ class BoxConnector(Connector):
             data = {"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": assertion,
                     "client_id": s["clientID"], "client_secret": s["clientSecret"]}
         else:
-            for k in ("client_id", "client_secret", "enterprise_id"):
-                if not c.get(k):
-                    raise ConnectorError(f"Box {k} is required")
-            data = {"grant_type": "client_credentials", "client_id": c["client_id"],
-                    "client_secret": c["client_secret"], "box_subject_type": "enterprise",
-                    "box_subject_id": str(c["enterprise_id"])}
+            cid, sec = self.app_creds()
+            if not c.get("enterprise_id"):
+                raise ConnectorError("Box enterprise_id is required")
+            data = {"grant_type": "client_credentials", "client_id": cid, "client_secret": sec,
+                    "box_subject_type": "enterprise", "box_subject_id": str(c["enterprise_id"])}
         r = net.need(net.call(self._c, "POST", TOKEN_URL, data=data), 200, ctx="Box token")
         j = r.json()
         return j["access_token"], j.get("expires_in", 3600)
@@ -204,9 +252,9 @@ class BoxConnector(Connector):
         return net.need(r, 200, ctx="Box").json()
 
     def test(self):
-        me = self._get(f"{API}/users/me", fields="name,login")
+        me = self._get(f"{API}/users/me", fields="name,login,role")
         n = len(self.list_users())
-        return f"OK: authenticated as {me.get('name')} ({me.get('login')}); {n} managed users visible"
+        return f"OK: authenticated as {me.get('name')} ({me.get('login')}, {me.get('role')}); {n} managed users visible"
 
     def list_users(self):
         out, marker = [], None
@@ -220,7 +268,7 @@ class BoxConnector(Connector):
             if not marker:
                 return out
 
-    def target_user(self, user):
+    def target_user(self, user, secret=None):
         return BoxTargetUser(self, user)
 
     def sanitize(self, name):

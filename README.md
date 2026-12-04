@@ -9,7 +9,8 @@ Its own transfer engine talks to each platform's API directly. No rclone or othe
 | | |
 |---|---|
 | **Sources** | Nextcloud / ownCloud 10, read either from the server data directory (fast, no user credentials) or over WebDAV with each user's app password. Generic mounted folders (file servers, NAS). |
-| **Destinations** | Box (CCG or JWT, writing into each user's account with `As-User`), Google Drive (service account with domain-wide delegation), OneDrive for Business (Graph, app-only), local/mounted folder. |
+| **Destinations** | Box, Google Drive, OneDrive for Business, local/mounted folder. Each user's files land in their own account. |
+| **Browser sign-in** | **Sign in with Box** (admin account), **Grant admin consent** for Microsoft 365 (fills in the tenant for you), and Google either by service account or with **per-user sign-in links**. Pasting keys still works for Box CCG/JWT and Google service accounts. |
 | **User mapping** | Load users from the source (OCS API or data dir), auto-map by email against the destination's directory, map by hand, or import/export CSV. |
 | **Scan (pre-flight)** | Per-user file count and size, what's new or changed since the last run, and names or paths the destination will reject or rename. Issues can be downloaded as CSV. |
 | **Migrate** | Parallel users × parallel threads, chunked uploads for large files, retries with back-off on 429/5xx/`Retry-After`, original modified times preserved, empty folders kept. |
@@ -66,34 +67,57 @@ Don't use this mode with **server-side encryption** enabled, **ownCloud Infinite
 
 ## Destination setup
 
+### Browser sign-in basics
+
+The sign-in flows send your browser back to **`<CloudMigrator URL>/oauth/callback`**. Register that exact URL as the redirect URI on each app. The connection form shows the value to use.
+
+- `http://localhost:8080/oauth/callback` works for Box, Microsoft and Google while you use the UI on the host itself. Anything else must be `https://`.
+- Behind a reverse proxy, or for Google per-user links (which end users open from their own PCs), set **`CM_PUBLIC_URL`** to the address people reach CM on, e.g. `https://migrate.contoso.com`.
+- **Register the apps once and reuse them** for every customer: put their IDs in `.env` (`CM_BOX_CLIENT_ID/SECRET`, `CM_MS_CLIENT_ID/SECRET`, `CM_GOOGLE_CLIENT_ID/SECRET`). New connections can then leave client ID/secret blank. Each customer's admin just signs in or consents.
+- Refresh tokens are stored encrypted. **Sign out** on the connection card deletes them.
+
 ### Box
 
-Create a **Custom App** in the Box Developer Console with **Server Authentication**: either *Client Credentials Grant* (simplest) or *JWT*.
+**Option A: Sign in with Box (recommended)**
 
-- **App access level:** App + Enterprise Access
-- **Application scopes:** Read and write all files and folders; Manage users
-- **Advanced features:** enable **Make API calls using the as-user header**
-- Have a Box admin **authorize the app** in the Admin Console (Apps → Custom Apps Manager).
-- **CCG:** enter the Client ID, Client Secret and Enterprise ID. **JWT:** generate a keypair and paste the downloaded `*_config.json`.
+1. In the Box Developer Console create a **Custom App** with **User Authentication (OAuth 2.0)**.
+2. Scopes: *Read and write all files and folders*, *Manage users*. Advanced features: **Make API calls using the as-user header**.
+3. Add the redirect URI (see above) and copy the client ID/secret.
+4. In CloudMigrator choose *Sign in with Box*, save, and sign in as a **Box Admin or Co-Admin** (Co-Admins need the *Manage users* permission). The app may need to be enabled in the Admin Console (Apps → Custom Apps Manager), depending on the enterprise's app policy.
 
-Target users are Box **user IDs**. Auto-map fills them in by matching email to Box login. Files land in each user's own Box account, owned by them.
+Box refresh tokens are single-use and last 60 days unused. CloudMigrator rotates and saves them automatically. If a connection sits idle for over 60 days, sign in again.
 
-### Google Drive
+**Option B: CCG or JWT (server authentication).** Create a Custom App with *Server Authentication*, App + Enterprise Access, the same scopes, and as-user enabled. A Box admin must **authorize the app** in the Admin Console. Then enter the Client ID/Secret + Enterprise ID (CCG), or paste the `*_config.json` (JWT).
 
-1. Create a GCP project, enable the **Google Drive API** and **Admin SDK API**, and create a **service account** with a JSON key.
-2. In the Google Admin console go to Security → API controls → **Domain-wide delegation**, add the service account's client ID with these scopes:
-   `https://www.googleapis.com/auth/drive,https://www.googleapis.com/auth/admin.directory.user.readonly`
-3. In CloudMigrator, paste the key JSON and set **Workspace admin email**. It's used to list users and test the connection.
-
-Target users are email addresses.
+Target users are Box **user IDs**. Auto-map fills them in by matching email to Box login.
 
 ### OneDrive for Business
 
-1. Register an Entra ID app and add **Application** permissions `Files.ReadWrite.All` and `User.Read.All`, then **grant admin consent**. Create a client secret.
-2. Enter the tenant ID, client ID and secret.
-3. Each user's OneDrive must be **provisioned** first (the user has signed in once, or you pre-provision with `Request-SPOPersonalSite`).
+1. Register an **Entra ID app**: *Accounts in any organizational directory* (multi-tenant) if you'll use it for several customers.
+2. Add a **Web** platform redirect URI (see above). Add **Application** permissions on Microsoft Graph: `Files.ReadWrite.All`, `User.Read.All`. Create a client secret.
+3. In CloudMigrator, create the connection (client ID/secret, or blank if set in `.env`) and click **Grant admin consent**. A Global Admin of the customer tenant signs in and accepts. The tenant ID is saved automatically.
+4. Permissions can take a few minutes to apply after consent. Click **Test** after that.
+5. Each user's OneDrive must be **provisioned** first (the user has signed in once, or you pre-provision with `Request-SPOPersonalSite`).
 
 Target users are UPNs. Names with `" * : < > ? / \ |`, reserved names (`CON`, `.lock`, …) or a trailing `.` are renamed automatically and reported in the scan. Paths over 400 characters are flagged.
+
+### Google Drive
+
+Google doesn't let one admin sign-in write into other users' Drives. Pick one of two modes:
+
+**Service account (no user action, best for large migrations)**
+
+1. Create a GCP project, enable the **Google Drive API** and **Admin SDK API**, and create a **service account** with a JSON key.
+2. In the Google Admin console go to Security → API controls → **Domain-wide delegation**, and add the service account's client ID with the scopes
+   `https://www.googleapis.com/auth/drive,https://www.googleapis.com/auth/admin.directory.user.readonly`
+3. Paste the key JSON and set **Workspace admin email**.
+
+**Per-user sign-in links (OAuth, no keys to create)**
+
+1. In GCP, enable the Drive API and Admin SDK API. Configure the **OAuth consent screen** as **Internal**, which avoids Google's verification for the Drive scope. Create an **OAuth client ID** of type *Web application* with the redirect URI from above.
+2. Create the connection in *Each user signs in via a link* mode. Optionally click **Sign in as Workspace admin** so the tool can list users for auto-mapping.
+3. On the project page, **Copy link** per user, or download **Sign-in links CSV** and mail-merge it. Each user opens their link, signs in with the mapped account and allows Drive access. The row then shows *connected*.
+4. Migrations only start for users who have connected. A sign-in with the wrong Google account is rejected.
 
 ## Settings (per project)
 
@@ -114,7 +138,8 @@ Target users are UPNs. Names with `" * : < > ? / \ |`, reserved names (`CON`, `.
 
 ```
 app/
-  main.py            FastAPI: REST API + static UI, HTTP Basic auth
+  main.py            FastAPI: REST API + static UI, HTTP Basic auth, sign-in callback/invite routes
+  oauth.py           Sign-in state, redirect URI, result pages
   engine.py          Job runner: scan / migrate, delta ledger, verification, retries
   db.py              SQLite (WAL) at /data/cloudmigrator.db
   crypto.py          Fernet encryption of stored secrets
@@ -129,6 +154,18 @@ app/
 ```
 
 Adding a platform means subclassing `Connector` (and `SourceUser` / `TargetUser`) in `app/connectors/` and registering it in `connectors/__init__.py`. The UI builds its forms from the connector's `FIELDS`.
+
+## Environment variables
+
+| Variable | Purpose |
+|---|---|
+| `ADMIN_USER` / `ADMIN_PASSWORD` | UI login |
+| `SECRET_KEY` | Encrypts stored credentials and tokens |
+| `CM_PUBLIC_URL` | External URL, used to build redirect URIs and per-user links |
+| `CM_BOX_CLIENT_ID` / `CM_BOX_CLIENT_SECRET` | Server-wide Box OAuth app (optional) |
+| `CM_MS_CLIENT_ID` / `CM_MS_CLIENT_SECRET` | Server-wide Entra app (optional) |
+| `CM_GOOGLE_CLIENT_ID` / `CM_GOOGLE_CLIENT_SECRET` | Server-wide Google OAuth client (optional) |
+| `CM_MAX_JOBS` | Jobs that may run at the same time (default 2) |
 
 ## Development
 

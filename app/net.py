@@ -82,3 +82,28 @@ class TokenCache:
     def invalidate(self, key=None):
         with self._lock:
             self._cache.pop(key, None)
+
+    def put(self, tok, ttl, key=None):
+        with self._lock:
+            self._cache[key] = (tok, time.time() + int(ttl or 3600))
+
+
+_shared = {}
+_shared_lock = threading.Lock()
+
+
+def shared_cache(name, fetch) -> TokenCache:
+    """Process-wide cache, so every connector instance for one connection refreshes through
+    one lock (required for providers whose refresh tokens are single-use, e.g. Box)."""
+    with _shared_lock:
+        c = _shared.get(name)
+        if c is None:
+            c = _shared[name] = TokenCache(fetch)
+        c._fetch = fetch
+        return c
+
+
+def drop_shared(prefix):
+    with _shared_lock:
+        for k in [k for k in _shared if k[: len(prefix)] == prefix]:
+            del _shared[k]

@@ -141,7 +141,8 @@ class Runner:
             else:
                 if not m["target_user"]:
                     raise RuntimeError("no target user mapped")
-                dst = dst_conn.target_user(m["target_user"])
+                dst = dst_conn.target_user(m["target_user"],
+                                           crypto.dec(m["target_secret"]) if m.get("target_secret") else None)
                 failed = self._migrate(st, p, settings, src, dst, dst_conn, m)
                 new_status = "migrated" if not failed else "errors"
             if st.cancel.is_set():

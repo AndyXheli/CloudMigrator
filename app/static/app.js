@@ -52,7 +52,11 @@ const routes = {
 };
 async function route() {
   timers.forEach(clearInterval); timers = [];
-  const [, name = "projects", id] = location.hash.split("/");
+  if ($("#modal").open) $("#modal").close();
+  const [path, query = ""] = location.hash.split("?");
+  const [, name = "projects", id] = path.split("/");
+  const qp = new URLSearchParams(query);
+  if (qp.get("oauth")) { toast(qp.get("msg") || (qp.get("oauth") === "ok" ? "Signed in" : "Sign-in failed"), qp.get("oauth") !== "ok"); history.replaceState(null, "", path); }
   $$("nav a").forEach((a) => a.classList.toggle("active", a.dataset.nav === name || (name === "project" && a.dataset.nav === "projects") || (name === "job" && a.dataset.nav === "jobs")));
   if (!KINDS) KINDS = await api("/kinds");
   try { await (routes[name] || viewProjects)(id); } catch (e) { view.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
@@ -79,7 +83,7 @@ function fieldHtml(f, cfg, secretsSet) {
 function applyShowIf(form) {
   $$("[data-show-if]", form).forEach((el) => {
     const cond = JSON.parse(el.dataset.showIf);
-    const ok = Object.entries(cond).every(([k, v]) => { const i = form.elements[k]; return i && i.value === v; });
+    const ok = Object.entries(cond).every(([k, v]) => { const i = form.elements[k]; return i && (Array.isArray(v) ? v.includes(i.value) : i.value === v); });
     el.style.display = ok ? "" : "none";
   });
 }
@@ -95,6 +99,7 @@ function connectionForm(existing) {
     <label>Type</label>
     <select name="__kind" ${existing ? "disabled" : ""}>${KINDS.map((k) => `<option value="${k.kind}" ${k.kind === kind ? "selected" : ""}>${esc(k.label)} (${k.roles.join(" / ")})</option>`).join("")}</select>
     <label>Name *</label><input name="__name" required value="${esc(existing ? existing.name : "")}">
+    <div id="oauth-hint"></div>
     <div id="kind-fields">${render(kind)}</div>
     <div class="actions"><button value="cancel" formnovalidate>Cancel</button><button class="primary" value="ok">Save</button></div>`,
     async (fd, f) => {
@@ -105,14 +110,33 @@ function connectionForm(existing) {
         else cfg[fl.name] = (fd.get(fl.name) ?? "").toString();
       }
       const body = { name: fd.get("__name"), kind: k, config: cfg };
-      if (existing) await api(`/connections/${existing.id}`, { method: "PUT", body });
-      else await api("/connections", { method: "POST", body });
-      toast("Connection saved"); route();
+      const saved = existing ? await api(`/connections/${existing.id}`, { method: "PUT", body }) : await api("/connections", { method: "POST", body });
+      toast("Connection saved");
+      if (saved.oauth && !saved.oauth.connected_as && k !== "gdrive") { await startSignIn(saved.id); return; }
+      route();
     });
   const sel = form.elements["__kind"];
-  sel.onchange = () => { $("#kind-fields", form).innerHTML = render(sel.value); applyShowIf(form); };
+  const hint = async (k) => {
+    const el = $("#oauth-hint", form);
+    if (!OAUTH_KINDS[k]) { el.innerHTML = ""; return; }
+    const info = await api("/oauth/info");
+    const app = info.server_apps[OAUTH_KINDS[k].env];
+    el.innerHTML = `<div class="help" style="background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin-top:10px">
+      Browser sign-in redirect URI (register it on the ${esc(OAUTH_KINDS[k].app)}):<br><span class="mono">${esc(info.redirect_uri)}</span>
+      ${app ? `<br>A server-wide ${esc(OAUTH_KINDS[k].app)} is configured, so client ID/secret can stay blank.` : ""}
+      ${!info.public_url_set && k === "gdrive" ? "<br>Users open their sign-in links from their own machines: set CM_PUBLIC_URL to an address they can reach." : ""}</div>`;
+  };
+  hint(kind);
+  sel.onchange = () => { $("#kind-fields", form).innerHTML = render(sel.value); applyShowIf(form); hint(sel.value); };
   form.addEventListener("change", () => applyShowIf(form));
   applyShowIf(form);
+}
+
+const OAUTH_KINDS = { box: { env: "BOX", app: "Box app" }, onedrive: { env: "MS", app: "Entra app registration (Web platform)" }, gdrive: { env: "GOOGLE", app: "Google OAuth client (Web application)" } };
+
+async function startSignIn(cid) {
+  const r = await api(`/connections/${cid}/oauth/start`, { method: "POST" });
+  location.href = r.url;
 }
 
 async function viewConnections() {
@@ -124,12 +148,19 @@ async function viewConnections() {
       <div class="card">
         <div class="row"><b>${esc(c.name)}</b><span class="spacer"></span><span class="pill">${esc(c.roles.join(" / "))}</span></div>
         <div class="muted" style="margin:4px 0 12px">${esc(c.label)}${c.config.server_url ? " · " + esc(c.config.server_url) : ""}${c.config.mode ? " · " + esc(c.config.mode) : ""}</div>
+        ${c.oauth ? `<div class="row" style="margin-bottom:10px">
+          <button class="small ${c.oauth.connected_as ? "" : "primary"}" data-signin="${c.id}">${esc(c.oauth.label)}</button>
+          <span class="${c.oauth.connected_as ? "" : "muted"}" style="font-size:12px">${c.oauth.connected_as ? `✓ ${esc(c.oauth.connected_as)}` : "not signed in"}</span>
+          ${c.oauth.connected_as ? `<button class="small" data-signout="${c.id}">Sign out</button>` : ""}</div>` : ""}
+        ${c.user_signin ? `<div class="help" style="margin-bottom:10px">Users sign in individually: send links from the project page.</div>` : ""}
         <div class="row"><button class="small" data-test="${c.id}">Test</button><button class="small" data-edit="${c.id}">Edit</button>
           <button class="small danger" data-del="${c.id}">Delete</button></div>
         <div class="help" id="test-${c.id}"></div>
       </div>`).join("")}</div>` : `<div class="card empty">No connections yet. Add your Nextcloud/ownCloud source and a destination.</div>`}`;
   $("#new").onclick = () => connectionForm(null);
   $$("[data-edit]").forEach((b) => b.onclick = () => connectionForm(conns.find((c) => c.id == b.dataset.edit)));
+  $$("[data-signin]").forEach((b) => b.onclick = run(() => startSignIn(b.dataset.signin)));
+  $$("[data-signout]").forEach((b) => b.onclick = run(async () => { if (!confirm("Remove the stored sign-in for this connection?")) return; await api(`/connections/${b.dataset.signout}/oauth/signout`, { method: "POST" }); route(); }));
   $$("[data-del]").forEach((b) => b.onclick = run(async () => { if (!confirm("Delete this connection?")) return; await api(`/connections/${b.dataset.del}`, { method: "DELETE" }); route(); }));
   $$("[data-test]").forEach((b) => b.onclick = run(async () => {
     const out = $(`#test-${b.dataset.test}`); out.textContent = "Testing…"; b.disabled = true;
@@ -178,13 +209,14 @@ async function viewProject(id) {
     <div class="row" style="margin-bottom:10px">
       <button id="load">Load source users</button><button id="automap">Auto-map</button>
       <button id="import">Import CSV</button><a class="btn" href="/api/projects/${id}/mappings.csv">Export CSV</a>
+      ${p.target.user_signin ? `<a class="btn" href="/api/projects/${id}/invites.csv" title="One personal sign-in link per user, to email out">Sign-in links CSV</a>` : ""}
       <span class="spacer"></span>
       <span class="muted" id="selcount"></span>
       <button id="scan">Scan</button><button class="primary" id="migrate">Migrate</button>
     </div>
     <div class="tablewrap"><table><thead><tr>
       <th><input type="checkbox" id="all" style="width:auto"></th><th>Source user</th><th>Target user</th>
-      ${p.source.needs_user_secret ? "<th>App password</th>" : ""}<th>Scan</th><th>Migrated</th><th>Status</th><th>Last run</th><th></th>
+      ${p.source.needs_user_secret ? "<th>App password</th>" : ""}${p.target.user_signin ? "<th>Destination sign-in</th>" : ""}<th>Scan</th><th>Migrated</th><th>Status</th><th>Last run</th><th></th>
     </tr></thead><tbody id="rows"></tbody></table></div>
     <datalist id="tusers"></datalist>
     <h2>Recent jobs</h2><div id="jobs"></div>`;
@@ -204,17 +236,20 @@ async function viewProject(id) {
       ["Users complete", `${tot.migrated}/${tot.users}`]].map(([k, v]) => `<div class="stat"><span>${k}</span><b>${v}</b></div>`).join("");
     const active = document.activeElement && document.activeElement.closest("#rows") ? document.activeElement.dataset : null;
     if (active && (active.tu || active.sec)) return; // don't clobber typing
+    const cols = 9 + (p.source.needs_user_secret ? 1 : 0) + (p.target.user_signin ? 1 : 0);
     $("#rows").innerHTML = maps.length ? maps.map((m) => `<tr>
       <td><input type="checkbox" data-sel="${m.id}" style="width:auto" ${keep.has(m.id) ? "checked" : ""}></td>
       <td><b>${esc(m.source_user)}</b><div class="muted">${esc(m.source_email || m.source_name || "")}</div></td>
       <td style="min-width:220px"><input list="tusers" data-tu="${m.id}" value="${esc(m.target_label || m.target_user || "")}" data-orig="${esc(m.target_label || m.target_user || "")}" placeholder="unmapped"></td>
       ${p.source.needs_user_secret ? `<td><input type="password" data-sec="${m.id}" placeholder="${m.has_secret ? "•••• saved" : "not set"}" style="min-width:120px"></td>` : ""}
+      ${p.target.user_signin ? `<td style="white-space:nowrap">${m.target_connected ? `<span class="pill ok">connected</span> <button class="small" data-disc="${m.id}">✕</button>` : `<span class="pill">waiting</span>`}
+        ${m.target_user ? `<button class="small" data-invite="${m.id}">Copy link</button>` : ""}</td>` : ""}
       <td>${m.scan ? `${fmtNum(m.scan.files)} files · ${fmtBytes(m.scan.bytes)}<div class="muted">${m.scan.new + m.scan.changed} to copy at scan${m.scan.issues ? ` · <a href="/api/mappings/${m.id}/issues.csv">${m.scan.issues} issues</a>` : ""}</div>` : '<span class="muted">—</span>'}</td>
       <td>${m.done_files ? `${fmtNum(m.done_files)} · ${fmtBytes(m.done_bytes)}` : '<span class="muted">—</span>'}${m.failed_files ? `<div><a href="/api/mappings/${m.id}/items.csv?status=failed" style="color:var(--bad)">${m.failed_files} failed</a></div>` : ""}</td>
       <td>${statusPill(m.status)}</td>
       <td class="muted">${fmtTime(m.last_run)}</td>
       <td><a class="btn small" href="/api/mappings/${m.id}/items.csv">Items</a> <button class="small" data-reset="${m.id}" title="Forget history; next run re-copies everything">Reset</button></td>
-    </tr>`).join("") : `<tr><td colspan="9" class="empty">No users yet — click “Load source users” or import a CSV.</td></tr>`;
+    </tr>`).join("") : `<tr><td colspan="${cols}" class="empty">No users yet — click “Load source users” or import a CSV.</td></tr>`;
     $("#jobs").innerHTML = jobsTable(jobs);
     bindRows(); updSel();
   }
@@ -233,6 +268,15 @@ async function viewProject(id) {
     $$("input[data-sec]").forEach((inp) => inp.onchange = run(async () => {
       await api(`/mappings/${inp.dataset.sec}`, { method: "PUT", body: { source_secret: inp.value } });
       inp.value = ""; inp.placeholder = "•••• saved"; toast("Password saved");
+    }));
+    $$("[data-invite]").forEach((b) => b.onclick = run(async () => {
+      const r = await api(`/mappings/${b.dataset.invite}/invite`, { method: "POST" });
+      try { await navigator.clipboard.writeText(r.url); toast(`Sign-in link for ${r.target_user} copied`); }
+      catch { prompt(`Sign-in link for ${r.target_user}:`, r.url); }
+    }));
+    $$("[data-disc]").forEach((b) => b.onclick = run(async () => {
+      if (!confirm("Forget this user's destination sign-in?")) return;
+      await api(`/mappings/${b.dataset.disc}/disconnect`, { method: "POST" }); refresh();
     }));
     $$("[data-reset]").forEach((b) => b.onclick = run(async () => {
       if (!confirm("Forget migration history for this user? The next run will re-upload everything (as new versions).")) return;

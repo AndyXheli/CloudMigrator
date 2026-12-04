@@ -2,10 +2,10 @@
 Entra app needs application permissions Files.ReadWrite.All + User.Read.All with admin consent."""
 import re
 import threading
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from .. import net
-from .base import Connector, ConnectorError, PutResult, TargetUser, field, iso, split
+from .base import Connector, ConnectorError, PutResult, TargetUser, field, iso, oauth_error, split
 
 G = "https://graph.microsoft.com/v1.0"
 SIMPLE_MAX = 4 * 1024 * 1024
@@ -111,24 +111,54 @@ class OneDriveConnector(Connector):
     label = "OneDrive for Business"
     roles = ("target",)
     max_path = 400
+    ENV_APP = "MS"
     FIELDS = [
-        field("tenant_id", "Tenant ID", required=True),
-        field("client_id", "Application (client) ID", required=True),
-        field("client_secret", "Client secret", type="password", secret=True, required=True,
-              help="App permissions: Files.ReadWrite.All, User.Read.All (admin consent)"),
+        field("tenant_id", "Tenant ID or domain",
+              help="Filled in automatically by 'Grant admin consent'. Required up front only for single-tenant apps."),
+        field("client_id", "Application (client) ID",
+              help="Leave blank to use the server-wide app (CM_MS_CLIENT_ID)"),
+        field("client_secret", "Client secret", type="password", secret=True,
+              help="App permissions: Files.ReadWrite.All, User.Read.All (application)"),
     ]
 
-    def __init__(self, cfg):
-        super().__init__(cfg)
+    def __init__(self, cfg, conn_id=None):
+        super().__init__(cfg, conn_id)
         self.tokens = net.TokenCache(self._fetch_token)
         self._c = net.client()
 
+    # ---------- browser admin consent
+    def oauth_label(self):
+        return "Grant admin consent"
+
+    def oauth_start(self, redirect_uri, state, mapping=None):
+        cid, _ = self.app_creds()
+        tenant = self.cfg.get("tenant_id") or "organizations"
+        return f"https://login.microsoftonline.com/{quote(tenant)}/v2.0/adminconsent?" + urlencode({
+            "client_id": cid, "scope": "https://graph.microsoft.com/.default",
+            "redirect_uri": redirect_uri, "state": state})
+
+    def oauth_finish(self, params, redirect_uri, mapping=None):
+        oauth_error(params)
+        if str(params.get("admin_consent", "")).lower() != "true" or not params.get("tenant"):
+            raise ConnectorError("admin consent was not granted")
+        tenant = params["tenant"]
+        self.cfg["tenant_id"] = tenant
+        self.mark_connected(f"tenant {tenant}", tenant_id=tenant)
+        try:
+            n = len(self.list_users())
+            return f"Admin consent granted for tenant {tenant}; {n} users visible"
+        except Exception:
+            return (f"Admin consent granted for tenant {tenant}. Permissions can take a few minutes "
+                    "to apply: click Test shortly")
+
     def _fetch_token(self, _key):
-        c = self.cfg
+        cid, sec = self.app_creds()
+        tenant = self.cfg.get("tenant_id")
+        if not tenant:
+            raise ConnectorError("no tenant yet: click 'Grant admin consent' on the connection")
         r = net.need(net.call(self._c, "POST",
-                              f"https://login.microsoftonline.com/{c.get('tenant_id')}/oauth2/v2.0/token",
-                              data={"grant_type": "client_credentials", "client_id": c.get("client_id"),
-                                    "client_secret": c.get("client_secret"),
+                              f"https://login.microsoftonline.com/{quote(tenant)}/oauth2/v2.0/token",
+                              data={"grant_type": "client_credentials", "client_id": cid, "client_secret": sec,
                                     "scope": "https://graph.microsoft.com/.default"}), 200, ctx="Entra token")
         j = r.json()
         return j["access_token"], j.get("expires_in", 3600)
@@ -150,7 +180,7 @@ class OneDriveConnector(Connector):
             url, params = j.get("@odata.nextLink"), None
         return out
 
-    def target_user(self, user):
+    def target_user(self, user, secret=None):
         return OneDriveTargetUser(self, user)
 
     def sanitize(self, name):

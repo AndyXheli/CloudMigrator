@@ -108,5 +108,5 @@ class LocalConnector(Connector):
     def source_user(self, user, secret=None):
         return LocalSourceUser(self._user_root(user))
 
-    def target_user(self, user):
+    def target_user(self, user, secret=None):
         return LocalTargetUser(self._user_root(user))

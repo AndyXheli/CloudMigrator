@@ -60,10 +60,21 @@ def conn() -> sqlite3.Connection:
     return c
 
 
+MIGRATIONS = [
+    ("mappings", "target_secret", "TEXT"),   # per-user OAuth refresh token (e.g. Google user sign-in)
+    ("mappings", "invite_token", "TEXT"),    # random token for the user's public sign-in link
+]
+
+
 def init():
     with _write_lock:
-        conn().executescript(SCHEMA)
-        conn().commit()
+        c = conn()
+        c.executescript(SCHEMA)
+        for table, col, typ in MIGRATIONS:
+            cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
+            if col not in cols:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+        c.commit()
 
 
 def q(sql, args=()):
