@@ -1,0 +1,16 @@
+services:
+  cloudmigrator:
+    build: .
+    image: cloudmigrator:latest
+    container_name: cloudmigrator
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    env_file: .env
+    volumes:
+      - ./data:/data                                  # database: mappings, history, reports
+      # Nextcloud/ownCloud data directory, read-only (local mode). Adjust the host path.
+      - /var/www/nextcloud/data:/source:ro
+    # The image runs as uid 33 (www-data) to read the Nextcloud data dir.
+    # If your data dir is owned by another uid, set it here:
+    # user: "33:33"
