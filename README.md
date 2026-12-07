@@ -1,6 +1,6 @@
 # CloudMigrator
 
-Self-hosted, Docker-based migration tool with a web UI. Moves users' files from **Nextcloud / ownCloud** (or any mounted file share) to **Box**, **Google Drive** or **OneDrive for Business**, with per-user mapping, pre-flight scans, delta re-runs, checksum verification and CSV reports.
+Self-hosted, Docker-based migration tool with a web UI. Moves users' files from **Nextcloud / ownCloud**, **Immich** (or any mounted file share) to **Box**, **Google Drive**, **OneDrive for Business** or **Nextcloud**, with per-user mapping, pre-flight scans, delta re-runs, checksum verification and CSV reports.
 
 Its own transfer engine talks to each platform's API directly. No rclone or other third-party sync tool is used.
 
@@ -8,8 +8,9 @@ Its own transfer engine talks to each platform's API directly. No rclone or othe
 
 | | |
 |---|---|
-| **Sources** | Nextcloud / ownCloud 10, read either from the server data directory (fast, no user credentials) or over WebDAV with each user's app password. Generic mounted folders (file servers, NAS). |
-| **Destinations** | Box, Google Drive, OneDrive for Business, local/mounted folder. Each user's files land in their own account. |
+| **Sources** | Nextcloud / ownCloud 10, read either from the server data directory (fast, no user credentials) or over WebDAV with each user's app password. Immich (API, per-user API key, originals plus Live Photo motion parts). Generic mounted folders (file servers, NAS). |
+| **Destinations** | Box, Google Drive, OneDrive for Business, Nextcloud (WebDAV, per-user app password), local/mounted folder. Each user's files land in their own account. |
+| **Live Photos** | When the destination is Nextcloud, HEIC/JPG + MOV pairs are tagged as Live Photos the same way the iOS app does it. **Link Live Photos** also fixes pairs already sitting in Nextcloud. |
 | **Browser sign-in** | **Sign in with Box** (admin account), **Grant admin consent** for Microsoft 365 (fills in the tenant for you), and Google either by service account or with **per-user sign-in links**. Pasting keys still works for Box CCG/JWT and Google service accounts. |
 | **User mapping** | Load users from the source (OCS API or data dir), auto-map by email against the destination's directory, map by hand, or import/export CSV. |
 | **Scan (pre-flight)** | Per-user file count and size, what's new or changed since the last run, and names or paths the destination will reject or rename. Issues can be downloaded as CSV. |
@@ -65,7 +66,29 @@ Don't use this mode with **server-side encryption** enabled, **ownCloud Infinite
 - **Admin credentials:** used to list users and emails.
 - **Per-user app passwords:** WebDAV can only read a user's files as that user. Generate app passwords (Settings → Security, or with `occ` on newer Nextcloud versions), then import them via CSV: `source_user,target_user,source_password`.
 
+## Immich source
+
+- **Server URL:** e.g. `https://photos.contoso.com`
+- **Admin API key:** optional, only used to list users (Account Settings → API Keys on an admin account).
+- **Per-user API key:** set per user in the project, or as the CSV `source_password` column. Each user creates one under Account Settings → API Keys, with at least `asset.read` and `asset.download`. Immich doesn't let an admin key read other users' libraries.
+- **What's copied:** each user's timeline (plus archive if enabled), as original files, into `{year}/{month}/<original name>` (layout is configurable). Trashed and locked-folder items are skipped. Albums aren't recreated.
+- **Live Photos:** the motion part is written next to its photo with the same base name (`IMG_1234.HEIC` + `IMG_1234.MOV`). When two different photos share a name in the same month, the later one gets ` (<asset id>)` appended, and the same suffix goes on its video.
+
+## Live Photos on Nextcloud
+
+The Nextcloud iOS app uploads a Live Photo as two files and links them by setting the WebDAV property `nc:metadata-files-live-photo` on each one to the other's file ID. Nextcloud then shows them as one Live Photo and hides the `.mov` in Files. CloudMigrator does the same (requires **Nextcloud 28+**):
+
+- **During migration** to a Nextcloud destination, every uploaded pair is linked. Pairs come from Immich (its `livePhotoVideoId`) and from files in the same folder that share a base name (`.heic/.heif/.jpg/.jpeg` + `.mov/.mp4`). Re-runs skip pairs that are already linked.
+- **Link Live Photos** (project page) fixes photos that are **already in Nextcloud**, however they got there. It walks the user's destination folder (or the whole account if the project has no destination folder), pairs same-name image + video files in each folder, and tags any that aren't linked yet. The source connection isn't used, so any project with the Nextcloud destination and the user's app password will do.
+- **Skipped groups:** a base name that has more than one image or video in a folder (e.g. `IMG_7.HEIC` + `IMG_7.JPG` + `IMG_7.MOV`) is skipped and counted as *ambiguous* in the job.
+- **Mismatched names:** files whose names don't match (e.g. Immich's default UUID file names on disk) can't be paired by name. Migrate them from Immich's API with this tool instead, which names them in pairs.
+
 ## Destination setup
+
+### Nextcloud
+
+- **Server URL** of the destination server. **Admin user/password** are optional, used to list users for auto-mapping.
+- **Per-user app password:** set it per user in the project, or as the 4th CSV column `target_password`. Generate one under Settings → Security → *Create new app password*. Files are written over WebDAV as that user, so they are owned and indexed normally (no `occ files:scan` needed). Large files use Nextcloud's chunked upload, and the original modified time is kept.
 
 ### Browser sign-in basics
 
@@ -130,7 +153,7 @@ Google doesn't let one admin sign-in write into other users' Drives. Pick one of
 
 ## What is *not* migrated (v1)
 
-- Shares and public links, permissions, comments, tags, version history and trash
+- Shares and public links, permissions, comments, tags, version history and trash; Immich albums, faces and favorites
 - Group folders / external storage in data-directory mode (use WebDAV)
 - Deletions: files removed from the source after a run are **not** deleted in the destination
 
@@ -145,7 +168,8 @@ app/
   crypto.py          Fernet encryption of stored secrets
   net.py             Retrying HTTP client, token cache
   connectors/
-    nextcloud.py     Data-dir + WebDAV source, OCS user listing
+    nextcloud.py     Data-dir + WebDAV source, WebDAV target, OCS user listing, Live Photo linking
+    immich.py        Immich API source with Live Photo pairs
     local.py         Mounted-folder source/target
     box.py           CCG/JWT, As-User, simple + chunked upload sessions
     gdrive.py        Service-account impersonation, resumable uploads
