@@ -1,3 +1,5 @@
+# Works with `docker compose up -d --build` (values from .env) and Portainer Git stacks
+# (set the same variables under the stack's "Environment variables").
 services:
   cloudmigrator:
     build: .
@@ -5,12 +7,25 @@ services:
     container_name: cloudmigrator
     restart: unless-stopped
     ports:
-      - "8080:8080"
-    env_file: .env
+      - "${CM_PORT:-8080}:8080"
+    environment:
+      ADMIN_USER: ${ADMIN_USER:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD}
+      SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY (openssl rand -hex 32)}
+      CM_PUBLIC_URL: ${CM_PUBLIC_URL:-}
+      CM_MAX_JOBS: ${CM_MAX_JOBS:-2}
+      CM_BOX_CLIENT_ID: ${CM_BOX_CLIENT_ID:-}
+      CM_BOX_CLIENT_SECRET: ${CM_BOX_CLIENT_SECRET:-}
+      CM_MS_CLIENT_ID: ${CM_MS_CLIENT_ID:-}
+      CM_MS_CLIENT_SECRET: ${CM_MS_CLIENT_SECRET:-}
+      CM_GOOGLE_CLIENT_ID: ${CM_GOOGLE_CLIENT_ID:-}
+      CM_GOOGLE_CLIENT_SECRET: ${CM_GOOGLE_CLIENT_SECRET:-}
     volumes:
-      - ./data:/data                                  # database: mappings, history, reports
-      # Nextcloud/ownCloud data directory, read-only (local mode). Adjust the host path.
-      - /var/www/nextcloud/data:/source:ro
-    # The image runs as uid 33 (www-data) to read the Nextcloud data dir.
-    # If your data dir is owned by another uid, set it here:
+      - cloudmigrator-data:/data                     # database: mappings, history, reports
+      # Source data mounted read-only (Nextcloud/ownCloud data dir or a file share), for local mode.
+      - ${SOURCE_DIR:-/srv/cloudmigrator/source}:/source:ro
+    # The image runs as uid 33 (www-data) to read a Nextcloud data dir. Override if needed:
     # user: "33:33"
+
+volumes:
+  cloudmigrator-data:

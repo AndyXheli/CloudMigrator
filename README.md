@@ -26,11 +26,24 @@ Its own transfer engine talks to each platform's API directly. No rclone or othe
 git clone https://github.com/AndyXheli/CloudMigrator.git && cd CloudMigrator
 cp .env.example .env
 # set ADMIN_PASSWORD and SECRET_KEY (openssl rand -hex 32)
-# edit docker-compose.yml: point the /source mount at your Nextcloud/ownCloud data directory
+# optional: SOURCE_DIR=/var/www/nextcloud/data in .env (mounted read-only at /source)
 docker compose up -d --build
 ```
 
 Open `http://<host>:8080` and sign in with `ADMIN_USER` / `ADMIN_PASSWORD`.
+
+### Portainer
+
+**Stacks → Add stack → Repository**
+
+| Field | Value |
+|---|---|
+| Repository URL | `https://github.com/AndyXheli/CloudMigrator` |
+| Repository reference | `refs/heads/main` |
+| Compose path | `docker-compose.yml` |
+| Authentication | off (public repo) |
+
+Under **Environment variables** add at least `ADMIN_PASSWORD` and `SECRET_KEY`. Optionally add `SOURCE_DIR` (host path mounted read-only at `/source`), `CM_PORT`, `CM_PUBLIC_URL` and the `CM_*_CLIENT_ID/SECRET` values. Enable **Automatic updates** (polling or webhook) to redeploy when `main` changes. The database lives in the `cloudmigrator-data` volume.
 
 > Keep `SECRET_KEY` safe. If you lose it, the stored credentials can't be decrypted and you'll have to enter them again.
 
