@@ -63,6 +63,7 @@ def conn() -> sqlite3.Connection:
 MIGRATIONS = [
     ("mappings", "target_secret", "TEXT"),   # per-user OAuth refresh token (e.g. Google user sign-in)
     ("mappings", "invite_token", "TEXT"),    # random token for the user's public sign-in link
+    ("items", "live_pair", "TEXT"),          # source path of the Live Photo partner it is linked to
 ]
 
 

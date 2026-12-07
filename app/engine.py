@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from . import crypto, db
 from .connectors import build
 from .connectors.base import HashingReader
+from .connectors.nextcloud import live_kind, name_pairs
 
 MAX_EVENTS_PER_JOB = 20000
 
@@ -27,7 +28,8 @@ class JobState:
         self.events = 0
         self.stats = {"users_total": 0, "users_done": 0, "users_failed": 0,
                       "files_seen": 0, "bytes_seen": 0, "files_done": 0, "bytes_done": 0,
-                      "files_skipped": 0, "files_unchanged": 0, "files_failed": 0, "current": []}
+                      "files_skipped": 0, "files_unchanged": 0, "files_failed": 0,
+                      "live_linked": 0, "live_already": 0, "live_failed": 0, "live_ambiguous": 0, "current": []}
 
     def add(self, **kw):
         with self.lock:
@@ -130,10 +132,20 @@ class Runner:
         name = m["source_user"]
         with st.lock:
             st.stats["current"].append(name)
-        db.x("UPDATE mappings SET status=? WHERE id=?", ("scanning" if kind == "scan" else "migrating", m["id"]))
+        db.x("UPDATE mappings SET status=? WHERE id=?",
+             ({"scan": "scanning", "link_live": "linking"}.get(kind, "migrating"), m["id"]))
         src = dst = None
         new_status = "failed"
         try:
+            tsecret = crypto.dec(m["target_secret"]) if m.get("target_secret") else None
+            if kind == "link_live":
+                if not m["target_user"]:
+                    raise RuntimeError("no target user mapped")
+                dst = dst_conn.target_user(m["target_user"], tsecret)
+                self._relink(st, p, dst, dst_conn, m)
+                new_status = "linked" if not st.cancel.is_set() else "cancelled"
+                self.log(st, "info", f"{name}: Live Photos {new_status}")
+                return
             src = src_conn.source_user(name, crypto.dec(m["source_secret"]) if m["source_secret"] else None)
             if kind == "scan":
                 self._scan(st, p, settings, src, dst_conn, m)
@@ -141,8 +153,7 @@ class Runner:
             else:
                 if not m["target_user"]:
                     raise RuntimeError("no target user mapped")
-                dst = dst_conn.target_user(m["target_user"],
-                                           crypto.dec(m["target_secret"]) if m.get("target_secret") else None)
+                dst = dst_conn.target_user(m["target_user"], tsecret)
                 failed = self._migrate(st, p, settings, src, dst, dst_conn, m)
                 new_status = "migrated" if not failed else "errors"
             if st.cancel.is_set():
@@ -220,6 +231,7 @@ class Runner:
         if root:
             dst.ensure_dir(posixpath.join(*root))
         sem = threading.BoundedSemaphore(threads * 4)
+        pairs = {}
         with ThreadPoolExecutor(threads, thread_name_prefix=f"m{mid}") as pool:
             for e in src.walk():
                 if st.cancel.is_set():
@@ -232,6 +244,8 @@ class Runner:
                         self.log(st, "warn", f"{m['source_user']}: folder {e.path}: {ex}")
                     continue
                 st.add(files_seen=1, bytes_seen=e.size)
+                if e.pair and live_kind(e.path) == "image":
+                    pairs[e.path] = e.pair
                 if self._unchanged(ledger.get(e.path), e):
                     st.add(files_unchanged=1)
                     continue
@@ -242,8 +256,82 @@ class Runner:
                 sem.acquire()
                 fut = pool.submit(self._xfer, st, m, src, dst, e, tp, overwrite)
                 fut.add_done_callback(lambda _f: sem.release())
+        if hasattr(dst, "link_live") and not st.cancel.is_set():
+            self._link_after_migrate(st, m, dst, pairs)
         row = db.one("SELECT COUNT(*) n FROM items WHERE mapping_id=? AND status='failed'", (mid,))
         return row["n"]
+
+    # ---------- Live Photos
+    def _link_pairs(self, st, m, dst, todo):
+        """todo: [(image_target_path, video_target_path, image_fileid, video_fileid, on_success)]"""
+        for ip, vp, iid, vid, done in todo:
+            if st.cancel.is_set():
+                return
+            try:
+                dst.link_live(ip, vp, iid, vid)
+                st.add(live_linked=1)
+                if done:
+                    done()
+            except Exception as ex:
+                st.add(live_failed=1)
+                self.log(st, "error", f"{m['source_user']}: Live Photo {ip}: {ex}")
+                if "Nextcloud 28" in str(ex):
+                    return
+
+    def _link_after_migrate(self, st, m, dst, explicit):
+        """Link pairs the source reported (Immich) plus same-name image/video pairs in one folder."""
+        mid = m["id"]
+        rows = {r["path"]: r for r in db.q(
+            "SELECT path,target_path,target_id,status,live_pair FROM items WHERE mapping_id=? AND status='done'", (mid,))}
+        by_target = {r["target_path"]: r["path"] for r in rows.values()}
+        named, amb = name_pairs(by_target)
+        st.add(live_ambiguous=amb)
+        pairs = dict(explicit)
+        for ti, tv in named:
+            pairs.setdefault(by_target[ti], by_target[tv])
+        todo = []
+        for ip, vp in pairs.items():
+            ri, rv = rows.get(ip), rows.get(vp)
+            if not ri or not rv or not ri["target_id"] or not rv["target_id"]:
+                continue
+            if ri["live_pair"] == vp and rv["live_pair"] == ip:
+                st.add(live_already=1)
+                continue
+
+            def done(ip=ip, vp=vp):
+                db.x("UPDATE items SET live_pair=? WHERE mapping_id=? AND path=?", (vp, mid, ip))
+                db.x("UPDATE items SET live_pair=? WHERE mapping_id=? AND path=?", (ip, mid, vp))
+            todo.append((ri["target_path"], rv["target_path"], ri["target_id"], rv["target_id"], done))
+        if todo:
+            self.log(st, "info", f"{m['source_user']}: linking {len(todo)} Live Photo pair(s)")
+        self._link_pairs(st, m, dst, todo)
+
+    def _relink(self, st, p, dst, dst_conn, m):
+        """Fix files already in Nextcloud: pair same-name HEIC/JPG + MOV/MP4 and tag them."""
+        if not hasattr(dst, "walk_files"):
+            raise RuntimeError("Live Photo linking is only available for Nextcloud destinations")
+        root = posixpath.join(*self._root_parts(p, dst_conn)) if self._root_parts(p, dst_conn) else ""
+        files = {}
+        for path, fid, linked in dst.walk_files(root):
+            if st.cancel.is_set():
+                return
+            if live_kind(path):
+                files[path] = (fid, linked)
+                st.add(files_seen=1)
+        pairs, amb = name_pairs(files)
+        st.add(live_ambiguous=amb)
+        todo = []
+        for ip, vp in pairs:
+            (iid, il), (vid, vl) = files[ip], files[vp]
+            if not iid or not vid:
+                continue
+            if str(il) == str(vid) and str(vl) == str(iid):
+                st.add(live_already=1)
+                continue
+            todo.append((ip, vp, iid, vid, None))
+        self.log(st, "info", f"{m['source_user']}: {len(pairs)} Live Photo pair(s) found, {len(todo)} to link"
+                             + (f", {amb} ambiguous name group(s) skipped" if amb else ""))
+        self._link_pairs(st, m, dst, todo)
 
     def _xfer(self, st, m, src, dst, e, tp, overwrite):
         err = None

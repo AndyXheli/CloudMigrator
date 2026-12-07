@@ -28,7 +28,7 @@ async function api(path, opts = {}) {
 const run = (fn) => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message, true); } };
 
 function statusPill(s) {
-  const cls = { migrated: "ok", done: "ok", scanned: "ok", errors: "warn", done_with_errors: "warn", interrupted: "warn",
+  const cls = { migrated: "ok", done: "ok", scanned: "ok", linked: "ok", linking: "run", errors: "warn", done_with_errors: "warn", interrupted: "warn",
     cancelled: "warn", failed: "bad", running: "run", migrating: "run", scanning: "run", queued: "run" }[s] || "";
   return `<span class="pill ${cls}">${esc((s || "new").replaceAll("_", " "))}</span>`;
 }
@@ -212,11 +212,12 @@ async function viewProject(id) {
       ${p.target.user_signin ? `<a class="btn" href="/api/projects/${id}/invites.csv" title="One personal sign-in link per user, to email out">Sign-in links CSV</a>` : ""}
       <span class="spacer"></span>
       <span class="muted" id="selcount"></span>
+      ${p.target.live_photos ? `<button id="livelink" title="Pair HEIC/JPG + MOV files already in Nextcloud and tag them as Live Photos, like the iOS app">Link Live Photos</button>` : ""}
       <button id="scan">Scan</button><button class="primary" id="migrate">Migrate</button>
     </div>
     <div class="tablewrap"><table><thead><tr>
       <th><input type="checkbox" id="all" style="width:auto"></th><th>Source user</th><th>Target user</th>
-      ${p.source.needs_user_secret ? "<th>App password</th>" : ""}${p.target.user_signin ? "<th>Destination sign-in</th>" : ""}<th>Scan</th><th>Migrated</th><th>Status</th><th>Last run</th><th></th>
+      ${p.source.needs_user_secret ? `<th>${esc(p.source.user_secret_label)}</th>` : ""}${p.target.needs_target_secret ? `<th>${esc(p.target.target_secret_label)}</th>` : ""}${p.target.user_signin ? "<th>Destination sign-in</th>" : ""}<th>Scan</th><th>Migrated</th><th>Status</th><th>Last run</th><th></th>
     </tr></thead><tbody id="rows"></tbody></table></div>
     <datalist id="tusers"></datalist>
     <h2>Recent jobs</h2><div id="jobs"></div>`;
@@ -235,13 +236,14 @@ async function viewProject(id) {
       ["Scan issues", fmtNum(tot.issues)], ["Migrated", `${fmtBytes(tot.doneb)}`], ["Files migrated", fmtNum(tot.done)], ["Failed files", fmtNum(tot.failed)],
       ["Users complete", `${tot.migrated}/${tot.users}`]].map(([k, v]) => `<div class="stat"><span>${k}</span><b>${v}</b></div>`).join("");
     const active = document.activeElement && document.activeElement.closest("#rows") ? document.activeElement.dataset : null;
-    if (active && (active.tu || active.sec)) return; // don't clobber typing
-    const cols = 9 + (p.source.needs_user_secret ? 1 : 0) + (p.target.user_signin ? 1 : 0);
+    if (active && (active.tu || active.sec || active.tsec)) return; // don't clobber typing
+    const cols = 9 + (p.source.needs_user_secret ? 1 : 0) + (p.target.needs_target_secret ? 1 : 0) + (p.target.user_signin ? 1 : 0);
     $("#rows").innerHTML = maps.length ? maps.map((m) => `<tr>
       <td><input type="checkbox" data-sel="${m.id}" style="width:auto" ${keep.has(m.id) ? "checked" : ""}></td>
       <td><b>${esc(m.source_user)}</b><div class="muted">${esc(m.source_email || m.source_name || "")}</div></td>
       <td style="min-width:220px"><input list="tusers" data-tu="${m.id}" value="${esc(m.target_label || m.target_user || "")}" data-orig="${esc(m.target_label || m.target_user || "")}" placeholder="unmapped"></td>
       ${p.source.needs_user_secret ? `<td><input type="password" data-sec="${m.id}" placeholder="${m.has_secret ? "•••• saved" : "not set"}" style="min-width:120px"></td>` : ""}
+      ${p.target.needs_target_secret ? `<td><input type="password" data-tsec="${m.id}" placeholder="${m.target_connected ? "•••• saved" : "not set"}" style="min-width:120px"></td>` : ""}
       ${p.target.user_signin ? `<td style="white-space:nowrap">${m.target_connected ? `<span class="pill ok">connected</span> <button class="small" data-disc="${m.id}">✕</button>` : `<span class="pill">waiting</span>`}
         ${m.target_user ? `<button class="small" data-invite="${m.id}">Copy link</button>` : ""}</td>` : ""}
       <td>${m.scan ? `${fmtNum(m.scan.files)} files · ${fmtBytes(m.scan.bytes)}<div class="muted">${m.scan.new + m.scan.changed} to copy at scan${m.scan.issues ? ` · <a href="/api/mappings/${m.id}/issues.csv">${m.scan.issues} issues</a>` : ""}</div>` : '<span class="muted">—</span>'}</td>
@@ -264,6 +266,10 @@ async function viewProject(id) {
       else if (targetUsers && targetUsers.length && v && p.target.kind === "box") { toast(`No Box user matches “${v}”`, true); inp.value = inp.dataset.orig; return; }
       await api(`/mappings/${inp.dataset.tu}`, { method: "PUT", body: { target_user: tid, target_label: label } });
       inp.dataset.orig = label; toast("Mapping saved");
+    }));
+    $$("input[data-tsec]").forEach((inp) => inp.onchange = run(async () => {
+      await api(`/mappings/${inp.dataset.tsec}`, { method: "PUT", body: { target_secret: inp.value } });
+      inp.value = ""; inp.placeholder = "•••• saved"; toast("Saved");
     }));
     $$("input[data-sec]").forEach((inp) => inp.onchange = run(async () => {
       await api(`/mappings/${inp.dataset.sec}`, { method: "PUT", body: { source_secret: inp.value } });
@@ -291,7 +297,7 @@ async function viewProject(id) {
     toast(`Matched ${r.matched}, unmatched ${r.unmatched}${r.target_users ? ` (${r.target_users} target users)` : ""}`); refresh();
   });
   $("#import").onclick = () => modal(`<h3>Import mappings</h3>
-      <div class="help">CSV columns: <span class="mono">source_user,target_user[,source_password]</span>. Header optional. For Box, target_user is the Box user ID; for Google/OneDrive, the email/UPN.</div>
+      <div class="help">CSV columns: <span class="mono">source_user,target_user[,source_password[,target_password]]</span> (source_password = app password / Immich API key; target_password = destination app password, e.g. Nextcloud). Header optional. For Box, target_user is the Box user ID; for Google/OneDrive, the email/UPN.</div>
       <label>CSV file</label><input type="file" name="file" accept=".csv,text/csv">
       <label>…or paste</label><textarea name="csv" placeholder="jdoe,12345678\nasmith,87654321"></textarea>
       <div class="actions"><button value="cancel" formnovalidate>Cancel</button><button class="primary">Import</button></div>`,
@@ -320,9 +326,10 @@ async function viewProject(id) {
     const ids = selected();
     if (kind === "migrate" && !confirm(`Start migration for ${ids.length || "all enabled"} user(s)?`)) return;
     const r = await api(`/projects/${id}/jobs`, { method: "POST", body: { kind, mapping_ids: ids } });
-    toast(`${kind === "scan" ? "Scan" : "Migration"} job #${r.job_id} started`); refresh();
+    toast(`${{ scan: "Scan", migrate: "Migration", link_live: "Live Photo linking" }[kind]} job #${r.job_id} started`); refresh();
   });
   $("#scan").onclick = start("scan");
+  if ($("#livelink")) $("#livelink").onclick = start("link_live");
   $("#migrate").onclick = start("migrate");
 
   await refresh();
@@ -344,8 +351,8 @@ function jobsTable(jobs) {
   ${jobs.map((j) => { const st = j.stats || {}; return `<tr>
     <td><a href="#/job/${j.id}">#${j.id}</a></td><td>${esc(j.project_name)}</td><td>${esc(j.kind)}</td><td>${statusPill(j.status)}</td>
     <td>${progress(st).users}</td>
-    <td>${j.kind === "scan" ? fmtNum(st.files_seen) + " scanned" : `${fmtNum(st.files_done)} copied · ${fmtNum(st.files_unchanged)} unchanged${st.files_failed ? ` · <span style="color:var(--bad)">${fmtNum(st.files_failed)} failed</span>` : ""}`}</td>
-    <td>${j.kind === "scan" ? fmtBytes(st.bytes_seen) : fmtBytes(st.bytes_done)}</td>
+    <td>${j.kind === "link_live" ? `${fmtNum(st.live_linked)} linked · ${fmtNum(st.live_already)} already${st.live_failed ? ` · <span style="color:var(--bad)">${fmtNum(st.live_failed)} failed</span>` : ""}` : j.kind === "scan" ? fmtNum(st.files_seen) + " scanned" : `${fmtNum(st.files_done)} copied · ${fmtNum(st.files_unchanged)} unchanged${st.files_failed ? ` · <span style="color:var(--bad)">${fmtNum(st.files_failed)} failed</span>` : ""}`}</td>
+    <td>${j.kind === "link_live" ? "—" : j.kind === "scan" ? fmtBytes(st.bytes_seen) : fmtBytes(st.bytes_done)}</td>
     <td>${dur(j.started_at, j.finished_at)}</td><td class="muted">${fmtTime(j.created_at)}</td></tr>`; }).join("")}</tbody></table>`;
 }
 
@@ -373,11 +380,16 @@ async function viewJob(id) {
     if (live && lastBytes !== null && now > lastT) rate = fmtBytes(((st.bytes_done || 0) - lastBytes) / (now - lastT)) + "/s";
     lastBytes = st.bytes_done || 0; lastT = now;
     $("#jbar").style.width = (!live ? 100 : j.kind === "scan" ? 50 : progress(st).pct) + "%";
-    const cells = j.kind === "scan"
+    const lp = [["Live Photos linked", fmtNum(st.live_linked)], ["Already linked", fmtNum(st.live_already)],
+      ["Ambiguous names", fmtNum(st.live_ambiguous)], ["Link failures", fmtNum(st.live_failed)]];
+    const cells = j.kind === "link_live"
+      ? [["Users", progress(st).users], ["Photo/video files", fmtNum(st.files_seen)], ...lp, ["Working on", esc((st.current || []).join(", ") || "—")]]
+      : j.kind === "scan"
       ? [["Users", progress(st).users], ["Files found", fmtNum(st.files_seen)], ["Data found", fmtBytes(st.bytes_seen)], ["Working on", esc((st.current || []).join(", ") || "—")]]
       : [["Users", progress(st).users], ["Copied", `${fmtNum(st.files_done)} · ${fmtBytes(st.bytes_done)}`], ["Unchanged (delta)", fmtNum(st.files_unchanged)],
          ["Skipped", fmtNum(st.files_skipped)], ["Failed", fmtNum(st.files_failed)], ["Seen so far", `${fmtNum(st.files_seen)} · ${fmtBytes(st.bytes_seen)}`],
-         ["Throughput", rate || "—"], ["Working on", esc((st.current || []).join(", ") || "—")]];
+         ["Throughput", rate || "—"], ...((st.live_linked || st.live_already || st.live_failed) ? lp.slice(0, 2).concat([lp[3]]) : []),
+         ["Working on", esc((st.current || []).join(", ") || "—")]];
     $("#jstats").innerHTML = cells.map(([k, v]) => `<div class="stat"><span>${k}</span><b style="font-size:16px">${v}</b></div>`).join("");
     const log = $("#jlog");
     for (const e of j.events) { const d = document.createElement("div"); d.className = e.level; d.textContent = `${new Date(e.ts * 1000).toLocaleTimeString()}  ${e.level.toUpperCase().padEnd(5)} ${e.msg}`; log.appendChild(d); after = e.id; }

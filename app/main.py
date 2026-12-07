@@ -66,6 +66,10 @@ def _public_conn(r):
     return {"id": r["id"], "name": r["name"], "kind": r["kind"],
             "label": cls.label if cls else r["kind"], "roles": list(cls.roles) if cls else [],
             "needs_user_secret": bool(inst and inst.needs_user_secret()),
+            "needs_target_secret": bool(inst and inst.needs_target_secret()),
+            "user_secret_label": cls.user_secret_label if cls else "",
+            "target_secret_label": cls.target_secret_label if cls else "",
+            "live_photos": r["kind"] == "nextcloud",
             "user_signin": bool(inst and inst.user_signin()),
             "oauth": inst.oauth_info() if inst else None,
             "config": {k: v for k, v in cfg.items() if k in plain_names},
@@ -320,6 +324,9 @@ def update_mapping(mid: int, body: dict = Body(...)):
     if "source_secret" in body:
         db.x("UPDATE mappings SET source_secret=? WHERE id=?",
              (crypto.enc(body["source_secret"]) if body["source_secret"] else None, mid))
+    if "target_secret" in body:
+        db.x("UPDATE mappings SET target_secret=? WHERE id=?",
+             (crypto.enc(body["target_secret"]) if body["target_secret"] else None, mid))
     return _public_mapping(db.one("SELECT * FROM mappings WHERE id=?", (mid,)))
 
 
@@ -339,7 +346,7 @@ def reset_mapping(mid: int):
 
 @api.post("/projects/{pid}/mappings/import")
 def import_csv(pid: int, body: dict = Body(...)):
-    """CSV columns: source_user,target_user[,source_password]  (header row optional)."""
+    """CSV columns: source_user,target_user[,source_password[,target_password]]  (header row optional)."""
     _project(pid)
     rows = list(csv.reader(io.StringIO(body.get("csv") or "")))
     if rows and rows[0] and rows[0][0].strip().lower() == "source_user":
@@ -351,6 +358,7 @@ def import_csv(pid: int, body: dict = Body(...)):
         su = r[0].strip()
         tu = r[1].strip() if len(r) > 1 and r[1].strip() else None
         sec = r[2] if len(r) > 2 and r[2] else None
+        tsec = r[3] if len(r) > 3 and r[3] else None
         existing = db.one("SELECT id FROM mappings WHERE project_id=? AND source_user=?", (pid, su))
         if existing:
             db.x("UPDATE mappings SET target_user=COALESCE(?,target_user), target_label=COALESCE(?,target_label) "
@@ -361,6 +369,8 @@ def import_csv(pid: int, body: dict = Body(...)):
                        (pid, su, tu, tu))
         if sec:
             db.x("UPDATE mappings SET source_secret=? WHERE id=?", (crypto.enc(sec), mid))
+        if tsec:
+            db.x("UPDATE mappings SET target_secret=? WHERE id=?", (crypto.enc(tsec), mid))
         n += 1
     return {"imported": n}
 
@@ -369,8 +379,9 @@ def import_csv(pid: int, body: dict = Body(...)):
 def export_csv(pid: int):
     rows = db.q("SELECT source_user, target_user, source_email, target_label FROM mappings WHERE project_id=? "
                 "ORDER BY source_user", (pid,))
-    return _csv([[r["source_user"], r["target_user"] or "", "", r["source_email"] or "", r["target_label"] or ""]
-                 for r in rows], ["source_user", "target_user", "source_password", "source_email", "target_label"],
+    return _csv([[r["source_user"], r["target_user"] or "", "", "", r["source_email"] or "", r["target_label"] or ""]
+                 for r in rows], ["source_user", "target_user", "source_password", "target_password", "source_email",
+                                  "target_label"],
                 f"mappings-{pid}.csv")
 
 
@@ -411,21 +422,29 @@ def invites_csv(pid: int, request: Request):
 def start_job(pid: int, body: dict = Body(...)):
     _project(pid)
     kind = body.get("kind")
-    if kind not in ("scan", "migrate"):
-        raise HTTPException(400, "kind must be scan or migrate")
+    if kind not in ("scan", "migrate", "link_live"):
+        raise HTTPException(400, "kind must be scan, migrate or link_live")
     ids = body.get("mapping_ids") or [m["id"] for m in db.q(
         "SELECT id FROM mappings WHERE project_id=? AND enabled=1", (pid,))]
     rows = [db.one("SELECT * FROM mappings WHERE id=? AND project_id=?", (i, pid)) for i in ids]
     rows = [r for r in rows if r]
-    busy = [r["source_user"] for r in rows if r["status"] in ("queued", "scanning", "migrating")]
+    busy = [r["source_user"] for r in rows if r["status"] in ("queued", "scanning", "migrating", "linking")]
     if busy:
         raise HTTPException(400, f"already queued/running: {', '.join(busy[:10])}")
-    if kind == "migrate":
+    if kind in ("migrate", "link_live"):
         missing = [r["source_user"] for r in rows if not r["target_user"]]
         if missing:
             raise HTTPException(400, f"no target user mapped for: {', '.join(missing[:10])}")
         p = _project(pid)
-        if build(_conn_row(p["target_id"])).user_signin():
+        tconn = build(_conn_row(p["target_id"]))
+        if kind == "link_live" and _conn_row(p["target_id"])["kind"] != "nextcloud":
+            raise HTTPException(400, "Live Photo linking needs a Nextcloud destination")
+        if tconn.needs_target_secret():
+            nopw = [r["target_user"] for r in rows if not r.get("target_secret")]
+            if nopw:
+                raise HTTPException(400, f"{tconn.target_secret_label} not set for: {', '.join(nopw[:10])}"
+                                         f"{' …' if len(nopw) > 10 else ''}")
+        if tconn.user_signin():
             pending = [r["target_user"] for r in rows if not r.get("target_secret")]
             if pending:
                 raise HTTPException(400, f"not signed in to the destination yet: {', '.join(pending[:10])}"

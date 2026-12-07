@@ -8,19 +8,58 @@ Two modes:
 
 The OCS provisioning API (admin credentials) is used to enumerate users and emails.
 """
+import posixpath
+import threading
+import uuid
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote, unquote, urlparse
 
 from .. import net
-from .base import Connector, ConnectorError, Entry, SourceUser, field, safe_user
+from .base import Connector, ConnectorError, Entry, PutResult, SourceUser, TargetUser, field, safe_user
 from .local import LocalSourceUser
 
 PROPFIND_BODY = (b'<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop>'
                  b"<d:getlastmodified/><d:getcontentlength/><d:resourcetype/>"
                  b"</d:prop></d:propfind>")
 D = "{DAV:}"
+OC = "{http://owncloud.org/ns}"
+NC = "{http://nextcloud.org/ns}"
+LIVE_PROP = "metadata-files-live-photo"
+TARGET_PROPFIND = (b'<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" '
+                   b'xmlns:nc="http://nextcloud.org/ns"><d:prop><d:resourcetype/><d:getcontentlength/>'
+                   b'<oc:fileid/><nc:metadata-files-live-photo/></d:prop></d:propfind>')
+SIMPLE_MAX = 64 * 1024 * 1024
+CHUNK = 64 * 1024 * 1024
+IMAGE_EXT = {".heic", ".heif", ".jpg", ".jpeg"}
+VIDEO_EXT = {".mov", ".mp4"}
+
+
+def live_kind(path):
+    ext = posixpath.splitext(path)[1].lower()
+    return "image" if ext in IMAGE_EXT else "video" if ext in VIDEO_EXT else None
+
+
+def name_pairs(paths):
+    """Pair image + video files sharing a folder and base name (IMG_1234.HEIC + IMG_1234.MOV),
+    the way iPhone exports and the Nextcloud iOS client name them. Ambiguous groups are skipped.
+    Returns (pairs [(image, video)], ambiguous_count)."""
+    groups = {}
+    for p in paths:
+        k = live_kind(p)
+        if k:
+            d, n = posixpath.split(p)
+            g = groups.setdefault((d, posixpath.splitext(n)[0].lower()), {"image": [], "video": []})
+            g[k].append(p)
+    pairs, ambiguous = [], 0
+    for g in groups.values():
+        if g["image"] and g["video"]:
+            if len(g["image"]) == 1 and len(g["video"]) == 1:
+                pairs.append((g["image"][0], g["video"][0]))
+            else:
+                ambiguous += 1
+    return pairs, ambiguous
 
 
 class _Stream:
@@ -107,17 +146,161 @@ class WebDavSourceUser(SourceUser):
         self.c.close()
 
 
+class NextcloudTargetUser(TargetUser):
+    """Writes into one Nextcloud user's files over WebDAV (chunked upload v2 for big files) and
+    links Live Photo pairs the way the iOS client does (nc:metadata-files-live-photo, NC 28+)."""
+
+    def __init__(self, server, user, dav_path, auth, verify=True):
+        self.server = server
+        self.user = user
+        self.base = server + dav_path.format(user=quote(user))
+        if not self.base.endswith("/"):
+            self.base += "/"
+        self.prefix = unquote(urlparse(self.base).path)
+        self.c = net.client(auth=auth, verify=verify)
+        self._dirs = {""}
+        self._lock = threading.Lock()
+
+    def _url(self, path):
+        return self.base + quote(path.strip("/"))
+
+    def ensure_dir(self, path):
+        path = path.strip("/")
+        with self._lock:
+            if path in self._dirs:
+                return path
+        parent = posixpath.dirname(path)
+        self.ensure_dir(parent)
+        r = net.call(self.c, "MKCOL", self._url(path) + "/")
+        if r.status_code not in (201, 405):     # 405 = already exists
+            raise net.HTTPFail(r, f"MKCOL {path}")
+        with self._lock:
+            self._dirs.add(path)
+        return path
+
+    def _stat(self, path):
+        r = net.call(self.c, "PROPFIND", self._url(path), headers={"Depth": "0", "Content-Type": "application/xml"},
+                     content=TARGET_PROPFIND)
+        if r.status_code == 404:
+            return None
+        net.need(r, 207, ctx=f"PROPFIND {path}")
+        for _, fid, size, linked, _ in self._parse(r.content):
+            return {"fileid": fid, "size": size, "linked": linked}
+        return None
+
+    def _parse(self, content):
+        root = ET.fromstring(content)
+        for resp in root.findall(f"{D}response"):
+            hpath = unquote(urlparse(resp.findtext(f"{D}href") or "").path)
+            if not hpath.startswith(self.prefix):
+                continue
+            rel = hpath[len(self.prefix):].strip("/")
+            prop = None
+            for ps in resp.findall(f"{D}propstat"):
+                if " 200 " in (ps.findtext(f"{D}status") or ""):
+                    prop = ps.find(f"{D}prop")
+            if prop is None:
+                continue
+            is_dir = prop.find(f"{D}resourcetype/{D}collection") is not None
+            size = prop.findtext(f"{D}getcontentlength")
+            yield rel, prop.findtext(f"{OC}fileid"), int(size) if size else None, \
+                (prop.findtext(f"{NC}{LIVE_PROP}") or None), is_dir
+
+    def put(self, path, reader, size, mtime, overwrite):
+        path = path.strip("/")
+        self.ensure_dir(posixpath.dirname(path))
+        dest = self._url(path)
+        hdr = {"X-OC-Mtime": str(int(mtime or 0)), "OC-Total-Length": str(size)}
+        if size <= SIMPLE_MAX:
+            data = reader.read(size + 1) if size else reader.read(1)
+            h = dict(hdr, **{"Content-Type": "application/octet-stream"})
+            if not overwrite:
+                h["If-None-Match"] = "*"
+            r = net.call(self.c, "PUT", dest, content=data, headers=h)
+            if r.status_code == 412:
+                return PutResult(skipped=True)
+            net.need(r, 200, 201, 204, ctx=f"PUT {path}")
+        else:
+            if not overwrite and self._stat(path):
+                return PutResult(skipped=True)
+            up = f"{self.server}/remote.php/dav/uploads/{quote(self.user)}/cm-{uuid.uuid4().hex}"
+            dh = {"Destination": dest}
+            net.need(net.call(self.c, "MKCOL", up, headers=dh), 201, ctx="start chunked upload")
+            try:
+                off, n = 0, 0
+                while off < size:
+                    chunk = reader.read(min(CHUNK, size - off))
+                    if not chunk:
+                        raise ConnectorError(f"source ended early at {off}/{size} bytes")
+                    n += 1
+                    net.need(net.call(self.c, "PUT", f"{up}/{n:05d}", content=chunk,
+                                      headers=dict(dh, **{"OC-Total-Length": str(size)})), 201, 204,
+                             ctx=f"upload chunk {n} of {path}")
+                    off += len(chunk)
+                r = net.call(self.c, "MOVE", f"{up}/.file",
+                             headers=dict(hdr, Destination=dest, Overwrite="T" if overwrite else "F"))
+                if r.status_code == 412:
+                    return PutResult(skipped=True)
+                net.need(r, 201, 204, ctx=f"assemble {path}")
+            except Exception:
+                try:
+                    net.call(self.c, "DELETE", up, retries=1)
+                except Exception:
+                    pass
+                raise
+        st = self._stat(path) or {}
+        return PutResult(id=st.get("fileid"), size=st.get("size"))
+
+    # ---------- Live Photos
+    def link_live(self, image_path, video_path, image_id, video_id):
+        """Point each file at the other's fileid, exactly like the Nextcloud iOS client."""
+        for path, other in ((image_path, video_id), (video_path, image_id)):
+            body = ('<?xml version="1.0"?><d:propertyupdate xmlns:d="DAV:" xmlns:nc="http://nextcloud.org/ns">'
+                    f'<d:set><d:prop><nc:{LIVE_PROP}>{int(other)}</nc:{LIVE_PROP}></d:prop></d:set>'
+                    '</d:propertyupdate>').encode()
+            r = net.need(net.call(self.c, "PROPPATCH", self._url(path), content=body,
+                                  headers={"Content-Type": "application/xml"}), 207, ctx=f"PROPPATCH {path}")
+            ok = any(" 200 " in (ps.findtext(f"{D}status") or "")
+                     for ps in ET.fromstring(r.content).iter(f"{D}propstat")
+                     if ps.find(f"{D}prop/{NC}{LIVE_PROP}") is not None)
+            if not ok:
+                raise ConnectorError("server refused the Live Photo property (needs Nextcloud 28 or newer)")
+
+    def walk_files(self, root=""):
+        """Yield (path, fileid, linked_fileid) for every file under root."""
+        stack = [root.strip("/")]
+        while stack:
+            d = stack.pop()
+            r = net.call(self.c, "PROPFIND", self._url(d) + ("/" if d else ""),
+                         headers={"Depth": "1", "Content-Type": "application/xml"}, content=TARGET_PROPFIND)
+            if r.status_code == 404:
+                continue
+            net.need(r, 207, ctx=f"PROPFIND /{d}")
+            for rel, fid, _, linked, is_dir in self._parse(r.content):
+                if rel == d:
+                    continue
+                if is_dir:
+                    stack.append(rel)
+                else:
+                    yield rel, fid, linked
+
+    def close(self):
+        self.c.close()
+
+
 class NextcloudConnector(Connector):
     kind = "nextcloud"
     label = "Nextcloud / ownCloud"
-    roles = ("source",)
+    roles = ("source", "target")
+    target_secret_label = "Nextcloud app password"
     FIELDS = [
-        field("mode", "Read files via", type="select", default="local",
+        field("mode", "Read files via (when used as a source)", type="select", default="local",
               options=[["local", "Server data directory (mounted)"], ["webdav", "WebDAV (per-user app password)"]]),
         field("data_dir", "Data directory (inside the container)", default="/source", show_if={"mode": "local"},
               help="Nextcloud/ownCloud 'datadirectory' mounted read-only, e.g. /var/www/nextcloud/data:/source:ro"),
         field("server_url", "Server URL", help="https://cloud.example.com - used for the user list (OCS) and WebDAV"),
-        field("dav_path", "WebDAV path", default="/remote.php/dav/files/{user}/", show_if={"mode": "webdav"}),
+        field("dav_path", "WebDAV path", default="/remote.php/dav/files/{user}/",
+              help="As a destination, files are always written over WebDAV with each user's app password"),
         field("admin_user", "Admin user", help="Used to list users and emails via the OCS provisioning API"),
         field("admin_password", "Admin password / app password", type="password", secret=True),
         field("email_domain", "Default email domain",
@@ -142,6 +325,21 @@ class NextcloudConnector(Connector):
     def needs_user_secret(self):
         return self.cfg.get("mode") == "webdav"
 
+    def needs_target_secret(self):
+        return True
+
+    def server_version(self):
+        with net.client(verify=self._verify()) as c:
+            r = net.call(c, "GET", f"{self._server()}/status.php", retries=2)
+            return net.need(r, 200, ctx="status.php").json().get("version", "")
+
+    def target_user(self, user, secret=None):
+        safe_user(user)
+        if not secret:
+            raise ConnectorError(f"no Nextcloud app password set for {user}")
+        return NextcloudTargetUser(self._server(), user, self.cfg.get("dav_path") or "/remote.php/dav/files/{user}/",
+                                   (user, secret), self._verify())
+
     def _ocs(self, c, path, **params):
         params["format"] = "json"
         r = net.call(c, "GET", f"{self._server()}/ocs/v1.php/cloud/{path}", params=params,
@@ -154,15 +352,23 @@ class NextcloudConnector(Connector):
 
     def test(self):
         msgs = []
+        if self.cfg.get("server_url"):
+            v = self.server_version()
+            major = int((v or "0").split(".")[0] or 0)
+            msgs.append(f"Server {v}" + ("" if major >= 28 else " (Live Photo linking needs 28+)"))
         if self.cfg.get("mode", "local") == "local":
             from .local import LocalConnector
-            msgs.append(LocalConnector({"root": self.cfg.get("data_dir") or "/source",
-                                        "user_path": "{user}/files"}).test())
+            try:
+                msgs.append("data dir " + LocalConnector({"root": self.cfg.get("data_dir") or "/source",
+                                                          "user_path": "{user}/files"}).test())
+            except ConnectorError as e:
+                if not self.cfg.get("server_url"):
+                    raise
+                msgs.append(f"data dir not mounted (fine if this is only a destination): {e}")
         if self._admin_auth():
-            n = len(self._ocs_users_ids())
-            msgs.append(f"OCS OK: {n} users")
-        elif self.cfg.get("mode") == "webdav":
-            raise ConnectorError("WebDAV mode needs admin credentials to list users")
+            msgs.append(f"OCS OK: {len(self._ocs_users_ids())} users")
+        if not msgs:
+            raise ConnectorError("set the server URL (and admin credentials to list users)")
         return " | ".join(msgs)
 
     def _ocs_users_ids(self):

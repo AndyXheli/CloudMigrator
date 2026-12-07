@@ -15,6 +15,7 @@ class Entry:
     is_dir: bool
     size: int = 0
     mtime: float = 0.0
+    pair: Optional[str] = None   # Live Photo partner (relative path), when the source knows it
 
 
 @dataclass
@@ -207,7 +208,14 @@ class Connector:
         """[{id, email, name}]; empty list means the platform can't enumerate (map manually / by email)."""
         return []
 
+    user_secret_label = "App password"
+    target_secret_label = "App password"
+
     def needs_user_secret(self) -> bool:
+        return False
+
+    def needs_target_secret(self) -> bool:
+        """True if each mapped destination user needs their own password/key (set per mapping)."""
         return False
 
     # --- roles
